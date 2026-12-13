@@ -1,11 +1,12 @@
 import os
 import time
 import uuid
-from typing import TypedDict, Annotated
+from typing import Annotated, TypedDict
 from langgraph.graph.message import add_messages
 from langgraph.graph import StateGraph, START, END
 from langgraph.prebuilt import ToolNode
-from langchain_groq import ChatGroq
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command, interrupt
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from langchain_tavily import TavilySearch
@@ -23,12 +24,16 @@ write_llm = ChatGoogleGenerativeAI(
     retries=1,
 )
 write_llm_with_tools=write_llm.bind_tools(tools)
-reviewer_llm= ChatGroq(
-    model=os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
-    groq_api_key=os.environ.get("GROQ_API_KEY"),
-    reasoning_format="hidden",
-    temperature=0.1,
-)
+# Optional AI reviewer, disabled so the human makes the approval decision.
+# from langchain_groq import ChatGroq
+#
+# reviewer_llm = ChatGroq(
+#     model=os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
+#     groq_api_key=os.environ.get("GROQ_API_KEY"),
+#     reasoning_format="hidden",
+#     temperature=0.1,
+# )
+
 class State(TypedDict):
     topic: str
     messages: Annotated[list, add_messages]
@@ -49,24 +54,27 @@ You should use the information gathered from the TavilySearch tool to inform you
 You should also ensure that the content is well-structured, clear, and engaging for the reader.
 Please provide the draft in a clear and organized manner, with appropriate headings and subheadings if necessary. 
 """
-REVIEWER_SYSTEM_PROMPT = """You are a strict reviewer for LinkedIn post drafts.
 
-Judge whether the post is publish-ready. Evaluate it against these criteria:
-1. Strong hook in the first line.
-2. One clear, valuable takeaway.
-3. Easy to skim, using short paragraphs.
-4. Roughly 150-200 words.
-5. Ends with an engaging question or call to action.
-6. Professional but human tone, not corporate or robotic.
-7. No hashtags.
+# Optional AI reviewer prompt; currently unused.
+# REVIEWER_SYSTEM_PROMPT = """You are a strict reviewer for LinkedIn post drafts.
+#
+# Judge whether the post is publish-ready. Evaluate it against these criteria:
+# 1. Strong hook in the first line.
+# 2. One clear, valuable takeaway.
+# 3. Easy to skim, using short paragraphs.
+# 4. Roughly 150-200 words.
+# 5. Ends with an engaging question or call to action.
+# 6. Professional but human tone, not corporate or robotic.
+# 7. No hashtags.
+#
+# Respond in exactly this format:
+# VERDICT: APPROVED or REJECTED
+# FEEDBACK: One short paragraph explaining why.
+#
+# Be strict but fair. Approve only if the post genuinely meets most criteria. If rejected, give
+# actionable suggestions. Do not rewrite the post or add anything outside the required format.
+# """
 
-Respond in exactly this format:
-VERDICT: APPROVED or REJECTED
-FEEDBACK: One short paragraph explaining why.
-
-Be strict but fair. Approve only if the post genuinely meets most criteria. If rejected, give
-actionable suggestions. Do not rewrite the post or add anything outside the required format.
-"""
 
 def write_content(state: State) -> State:
     """Generates a draft of content based on the topic provided in the state."""
@@ -125,44 +133,70 @@ def write_content(state: State) -> State:
 tool_node=ToolNode(tools)
 
 
-def reviewer_node(state: State) -> State:
-    """Evaluates the draft of content and provides feedback."""
-    draft = state["draft"]
-    log_progress(state, "Calling Groq reviewer")
-    messages = [
-        ("system", REVIEWER_SYSTEM_PROMPT),
-        ("user", f"Please review the following draft:\n\n{draft}"),
-    ]
-    response = reviewer_llm.invoke(messages)
-    review_feedback = str(response.text).strip()
-    if not review_feedback:
-        raise ValueError("Reviewer returned no text feedback.")
+# Optional AI reviewer node; uncomment with its model setup to enable.
+# def reviewer_node(state: State) -> State:
+#     log_progress(state, "Calling Groq reviewer")
+#     messages = [
+#         ("system", REVIEWER_SYSTEM_PROMPT),
+#         ("user", f"Please review the following draft:\n\n{state['draft']}"),
+#     ]
+#     response = reviewer_llm.invoke(messages)
+#     review = str(response.text).strip()
+#     if not review:
+#         raise ValueError("AI reviewer returned no text feedback.")
+#
+#     lines = review.splitlines()
+#     if len(lines) < 2:
+#         raise ValueError("AI reviewer response must contain VERDICT and FEEDBACK lines.")
+#
+#     verdict_label, verdict_separator, verdict = lines[0].partition(":")
+#     feedback_label, feedback_separator, feedback_text = lines[1].partition(":")
+#     if (
+#         not verdict_separator
+#         or verdict_label.strip() != "VERDICT"
+#         or not feedback_separator
+#         or feedback_label.strip() != "FEEDBACK"
+#     ):
+#         raise ValueError("AI reviewer response must use the VERDICT/FEEDBACK format.")
+#
+#     verdict = verdict.strip().upper()
+#     if verdict not in {"APPROVED", "REJECTED"}:
+#         raise ValueError(f"AI reviewer returned an invalid verdict: {verdict!r}.")
+#     feedback = "\n".join([feedback_text.strip(), *lines[2:]]).strip()
+#     state["review_feedback"] = feedback
+#     log_progress(state, f"AI reviewer verdict: {verdict}")
+#     return state
 
-    lines = review_feedback.strip().splitlines()
-    if len(lines) < 2:
-        raise ValueError("Reviewer response must contain VERDICT and FEEDBACK lines.")
 
-    verdict_label, separator, verdict = lines[0].partition(":")
-    feedback_label, feedback_separator, first_feedback_line = lines[1].partition(":")
-    if (
-        not separator
-        or verdict_label.strip() != "VERDICT"
-        or not feedback_separator
-        or feedback_label.strip() != "FEEDBACK"
-    ):
-        raise ValueError("Reviewer response must use the required VERDICT/FEEDBACK format.")
+def human_reviewer_node(state: State) -> State:
+    """Pauses the graph until the user approves or requests a revision."""
+    log_progress(state, "Waiting for human approval or revision feedback")
+    decision = interrupt(
+        {
+            "draft": state["draft"],
+            "review_feedback": state.get("review_feedback", ""),
+            "attempt": state.get("attempt", 0) + 1,
+        }
+    )
+    if not isinstance(decision, dict) or not isinstance(decision.get("approved"), bool):
+        raise ValueError("Human review must provide an approved decision.")
 
-    verdict = verdict.strip().upper()
-    if verdict not in {"APPROVED", "REJECTED"}:
-        raise ValueError(f"Reviewer returned an invalid verdict: {verdict!r}.")
-    feedback = "\n".join([first_feedback_line.strip(), *lines[2:]]).strip()
+    approved = decision["approved"]
+    feedback = decision.get("feedback", "")
+    if not isinstance(feedback, str):
+        raise TypeError("Human review feedback must be text.")
+    if not approved and not feedback.strip():
+        raise ValueError("Please provide feedback when requesting a revision.")
 
-    state["review_feedback"] = feedback
-    state["is_approved"] = verdict == "APPROVED"
+    state["is_approved"] = approved
+    if not approved:
+        state["review_feedback"] = feedback.strip()
     state["attempt"] = state.get("attempt", 0) + 1
-    log_progress(state, f"Review {state['attempt']} finished: {verdict}")
+    log_progress(
+        state,
+        f"Human review {state['attempt']}: {'APPROVED' if approved else 'REVISION REQUESTED'}",
+    )
     return state
-
 
 def route_after_review(state: State) -> str:
     """Stops after approval or three reviews; otherwise sends the draft for revision."""
@@ -175,15 +209,21 @@ def route_after_review(state: State) -> str:
 
 graph = StateGraph(State)
 graph.add_node("write_content", write_content)
-graph.add_node("review", reviewer_node)
+graph.add_node("human_review", human_reviewer_node)
+# Optional AI-review stage, placed before the human decision:
+# graph.add_node("ai_review", reviewer_node)
 graph.add_edge(START, "write_content")
-graph.add_edge("write_content", "review")
+# Replace the direct edge below with these edges to enable AI review:
+# graph.add_edge("write_content", "ai_review")
+# graph.add_edge("ai_review", "human_review")
+graph.add_edge("write_content", "human_review")
 graph.add_conditional_edges(
-    "review",
+    "human_review",
     route_after_review,
     {"revise": "write_content", "finish": END},
 )
-linkedin_post_graph = graph.compile()
+checkpoint_saver = MemorySaver()
+linkedin_post_graph = graph.compile(checkpointer=checkpoint_saver)
 
 
 def create_linkedin_post(topic: str, run_id: str | None = None) -> State:
@@ -199,7 +239,18 @@ def create_linkedin_post(topic: str, run_id: str | None = None) -> State:
         "attempt": 0,
         "run_id": run_id,
     }
-    result = linkedin_post_graph.invoke(initial_state)
+    config = {"configurable": {"thread_id": run_id}}
+    result = linkedin_post_graph.invoke(initial_state, config=config)
     log_progress(result, "LinkedIn post workflow completed")
+    return result
+
+
+def resume_linkedin_post(run_id: str, approved: bool, feedback: str = "") -> State:
+    """Resumes the workflow with the user's approval or revision feedback."""
+    print(f"[workflow:{run_id}] Resuming after human review", flush=True)
+    config = {"configurable": {"thread_id": run_id}}
+    decision = {"approved": approved, "feedback": feedback}
+    result = linkedin_post_graph.invoke(Command(resume=decision), config=config)
+    log_progress(result, "Workflow paused again or completed after human review")
     return result
 
