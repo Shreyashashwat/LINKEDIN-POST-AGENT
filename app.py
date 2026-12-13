@@ -9,7 +9,7 @@ load_dotenv()
 
 st.set_page_config(page_title="LinkedIn Post Reviewer", page_icon="✍️")
 st.title("LinkedIn Post Reviewer")
-st.write("Generate a draft, review the AI feedback, then approve it or request a revision.")
+st.write("Generate a draft, then approve it or request a revision with feedback.")
 
 
 def load_workflow():
